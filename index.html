@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>英文暗記アプリ（試作）</title>
+<style>
+  :root{
+    --bg:#0f1419; --panel:#1a2129; --panel2:#222c37; --line:#2e3a47;
+    --text:#e6edf3; --muted:#8b98a5; --accent:#4ca3ff; --ok:#3fb950; --warn:#d29922; --ng:#f85149;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Yu Gothic",sans-serif;
+       background:var(--bg);color:var(--text);line-height:1.6}
+  header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;
+         position:sticky;top:0;background:var(--bg);z-index:10}
+  header h1{font-size:18px;margin:0;flex:1}
+  .tabs{display:flex;gap:6px}
+  .tab{padding:6px 12px;border-radius:8px;background:var(--panel);border:1px solid var(--line);
+       cursor:pointer;font-size:13px;color:var(--muted)}
+  .tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  main{max-width:760px;margin:0 auto;padding:18px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:14px}
+  .en{font-size:20px;font-weight:600;letter-spacing:.2px}
+  .ja{color:var(--muted);margin-top:4px}
+  .notes{white-space:pre-wrap;background:var(--panel2);border-radius:8px;padding:10px;margin-top:10px;font-size:14px}
+  button{font-family:inherit;font-size:14px;padding:9px 14px;border-radius:8px;border:1px solid var(--line);
+         background:var(--panel2);color:var(--text);cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+  button.ghost{background:transparent}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  textarea,input{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);
+       border-radius:8px;padding:10px;font-family:inherit;font-size:15px}
+  textarea{min-height:120px;resize:vertical}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  .muted{color:var(--muted);font-size:13px}
+  .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:var(--panel2);
+        border:1px solid var(--line);color:var(--muted)}
+  .pill.due{color:var(--warn);border-color:var(--warn)}
+  .pill.new{color:var(--accent);border-color:var(--accent)}
+  .bar{height:8px;background:var(--panel2);border-radius:999px;overflow:hidden;margin-top:8px}
+  .bar > i{display:block;height:100%;background:var(--accent)}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+  .chip{padding:8px 12px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);cursor:pointer;user-select:none}
+  .chip.used{opacity:.35;pointer-events:none}
+  .score{font-size:34px;font-weight:700}
+  .score.ok{color:var(--ok)} .score.warn{color:var(--warn)} .score.ng{color:var(--ng)}
+  .stepbadge{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .diff ins{color:var(--ok);text-decoration:none}
+  .diff del{color:var(--ng)}
+  .blank{display:inline-block;min-width:60px;border-bottom:2px solid var(--accent);text-align:center;color:var(--accent)}
+  .hint{color:var(--muted);font-size:13px;margin-top:6px}
+  .empty{text-align:center;color:var(--muted);padding:40px 0}
+  hr{border:none;border-top:1px solid var(--line);margin:16px 0}
+  .small{font-size:12px;padding:5px 9px}
+  label.field{display:block;margin:10px 0 4px;font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <h1>英文暗記アプリ <span class="muted" style="font-size:12px">試作 v0</span></h1>
+  <div class="tabs">
+    <div class="tab active" data-tab="home">今日</div>
+    <div class="tab" data-tab="add">文を追加</div>
+    <div class="tab" data-tab="list">一覧</div>
+  </div>
+</header>
+<main id="app"></main>
+
+<script>
+/* ============================================================
+   英文暗記アプリ 試作 v0  — 自己完結（APIキー不要）
+   - 音読の自動採点（Web Speech API: 音声認識）
+   - 産出寄りテスト（cloze / 並べ替え / ディクテーション / 和文英訳 / 完全暗唱）
+   - 間隔反復（固定マイルストーン: 翌朝/その夜/1週/1月 → 以降 SM-2）
+   データは localStorage に保存。
+============================================================ */
+
+const KEY='em_cards_v1';
+const DAY=86400000;
+const READ_GOAL=3;          // 音読の必要回数
+const PASS=0.80;            // 合格とみなす一致率
+const MILESTONES=['翌朝','その夜','1週間後','1ヶ月後'];
+
+/* ---------- ストレージ ---------- */
+const load=()=>{try{return JSON.parse(localStorage.getItem(KEY))||[]}catch(e){return[]}};
+const save=c=>localStorage.setItem(KEY,JSON.stringify(c));
+let cards=load();
+const uid=()=>Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);
+
+/* ---------- 日付ヘルパ ---------- */
+function atHour(date,h){const d=new Date(date);d.setHours(h,0,0,0);return d.getTime();}
+function nextDay(h){const d=new Date();d.setDate(d.getDate()+1);return atHour(d,h);}
+function plusDays(n,h){const d=new Date();d.setDate(d.getDate()+n);return atHour(d,h);}
+
+/* マイルストーンに沿って次回期限を決める */
+function scheduleNext(card,passed){
+  if(!passed){ // 覚えていない → 当日中に再テスト、進捗は戻す
+    card.due=Date.now()+10*60*1000; // 10分後（練習モードならすぐ）
+    card.lapses=(card.lapses||0)+1;
+    card.ease=Math.max(1.3,(card.ease||2.5)-0.2);
+    return;
+  }
+  card.reps=(card.reps||0)+1;
+  if(card.msIndex<MILESTONES.length){
+    const m=MILESTONES[card.msIndex];
+    card.msIndex++;
+    if(m==='翌朝')      card.due=nextDay(7);
+    else if(m==='その夜')card.due=nextDay(20);
+    else if(m==='1週間後')card.due=plusDays(7,7);
+    else if(m==='1ヶ月後'){card.due=plusDays(30,7);card.intervalDays=30;}
+  }else{ // 以降は SM-2 で伸ばす
+    card.intervalDays=Math.round((card.intervalDays||30)*(card.ease||2.5));
+    card.ease=Math.min(2.8,(card.ease||2.5)+0.1);
+    card.due=Date.now()+card.intervalDays*DAY;
+  }
+}
+
+/* ---------- 文字列ユーティリティ ---------- */
+const norm=s=>s.toLowerCase().replace(/[^a-z0-9'\s]/g,' ').replace(/\s+/g,' ').trim();
+const words=s=>norm(s).split(' ').filter(Boolean);
+
+/* 単語レベルの一致率（編集距離ベース） */
+function similarity(a,b){
+  const A=words(a),B=words(b);
+  if(A.length===0&&B.length===0)return 1;
+  const m=A.length,n=B.length,dp=Array.from({length:m+1},()=>new Array(n+1).fill(0));
+  for(let i=0;i<=m;i++)dp[i][0]=i;
+  for(let j=0;j<=n;j++)dp[0][j]=j;
+  for(let i=1;i<=m;i++)for(let j=1;j<=n;j++){
+    dp[i][j]=A[i-1]===B[j-1]?dp[i-1][j-1]:1+Math.min(dp[i-1][j],dp[i][j-1],dp[i-1][j-1]);
+  }
+  return 1-dp[m][n]/Math.max(m,n);
+}
+function diffHTML(target,got){ // ざっくり語単位diff
+  const A=words(target),B=new Set(words(got));
+  return A.map(w=>B.has(w)?`<ins>${w}</ins>`:`<del>${w}</del>`).join(' ');
+}
+
+/* ---------- 音声（TTS / 音声認識） ---------- */
+const KEY_VOICE='em_voice';
+let _voices=[];
+function loadVoices(){ _voices=(window.speechSynthesis&&speechSynthesis.getVoices())||[]; }
+function enVoices(){ return _voices.filter(v=>/^en(-|_|$)/i.test(v.lang)); }
+function bestVoiceName(){
+  const saved=localStorage.getItem(KEY_VOICE);
+  if(saved&&_voices.some(v=>v.name===saved))return saved;
+  const en=enVoices();
+  // 高品質な声を優先（Chromeのネット音声 / macOSの自然な声）
+  const pref=[/Google US English/i,/Samantha/i,/\bAva\b/i,/Allison/i,/Serena/i,/Zoe/i,/Karen/i,/Google UK English/i,/Daniel/i];
+  for(const p of pref){const v=en.find(v=>p.test(v.name));if(v)return v.name;}
+  const us=en.filter(v=>/en[-_]US/i.test(v.lang)&&!/compact/i.test(v.name));
+  if(us[0])return us[0].name;
+  return (en[0]&&en[0].name)||'';
+}
+function speak(text,rate=0.92){
+  return new Promise(res=>{
+    try{
+      if(!window.speechSynthesis){res();return;}
+      if(!_voices.length)loadVoices();
+      const go=()=>{
+        speechSynthesis.cancel();
+        const u=new SpeechSynthesisUtterance(text);
+        u.rate=rate;
+        const v=_voices.find(x=>x.name===bestVoiceName());
+        if(v){u.voice=v;u.lang=v.lang;}else{u.lang='en-US';}
+        u.onend=res;u.onerror=res;
+        speechSynthesis.speak(u);
+        // Chrome 不具合対策: pause状態のまま無音になるのを防ぐ
+        setTimeout(()=>{try{if(speechSynthesis.paused)speechSynthesis.resume();}catch(e){}},120);
+      };
+      // 音声リストがまだ読み込まれていなければ少し待つ
+      if(!_voices.length){
+        let tries=0;
+        const t=setInterval(()=>{
+          loadVoices();tries++;
+          if(_voices.length||tries>10){clearInterval(t);go();}
+        },100);
+      }else go();
+    }catch(e){res();}
+  });
+}
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+/* 連続録音: 途中で間を置いても切れない。window.__stopRec() で停止して確定。
+   onUpdate(text) で認識途中のテキストを随時返す。 */
+function listenManual(onUpdate){
+  return new Promise((res,rej)=>{
+    if(!SR){rej('音声認識に未対応（Chrome推奨）');return;}
+    let r, text='', stopped=false;
+    const build=e=>{let t='';for(let i=0;i<e.results.length;i++)t+=e.results[i][0].transcript+' ';return t.trim();};
+    function mk(){
+      r=new SR();r.lang='en-US';r.continuous=true;r.interimResults=true;r.maxAlternatives=1;
+      let local='';
+      r.onresult=e=>{local=build(e);if(onUpdate)onUpdate((text?text+' ':'')+local);};
+      r.onerror=ev=>{ if(ev.error==='not-allowed'||ev.error==='service-not-allowed'){stopped=true;rej('マイクが許可されていません');} };
+      r.onend=()=>{
+        if(local)text=(text?text+' ':'')+local;
+        if(stopped)res(text.trim());
+        else{ try{mk();}catch(_){res(text.trim());} } // 短い無音で切れても自動再開
+      };
+      r.start();
+    }
+    window.__stopRec=()=>{stopped=true;try{r.stop();}catch(_){}};
+    try{mk();}catch(e){rej('録音を開始できませんでした');}
+  });
+}
+
+/* ============================================================
+   Claude API（OCR / 解説生成 / 意味ベース採点）
+   ※ 試作版はブラウザ直叩き。キーは localStorage に保存。
+     Webアプリ版では中継サーバー（プロキシ）に置き換える。
+============================================================ */
+const KEY_API='em_apikey';
+const getKey=()=>localStorage.getItem(KEY_API)||'';
+const setKey=k=>localStorage.setItem(KEY_API,k.trim());
+const hasKey=()=>!!getKey();
+const MODEL='claude-opus-4-8';
+
+async function callClaude({system,content,schema,maxTokens=4000}){
+  if(!hasKey())throw new Error('APIキーが未設定です（「文を追加」タブで設定）');
+  const body={model:MODEL,max_tokens:maxTokens,messages:[{role:'user',content}]};
+  if(system)body.system=system;
+  if(schema)body.output_config={format:{type:'json_schema',schema}};
+  const res=await fetch('https://api.anthropic.com/v1/messages',{
+    method:'POST',
+    headers:{
+      'content-type':'application/json',
+      'x-api-key':getKey(),
+      'anthropic-version':'2023-06-01',
+      'anthropic-dangerous-direct-browser-access':'true',
+    },
+    body:JSON.stringify(body),
+  });
+  if(!res.ok){
+    let msg=res.status+'';
+    try{const e=await res.json();msg=e.error?.message||msg;}catch(_){}
+    throw new Error('API エラー: '+msg);
+  }
+  const data=await res.json();
+  const text=(data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
+  return schema?JSON.parse(text):text;
+}
+
+/* 写真OCR: 画像 → {pairs:[{en,ja}]} */
+async function ocrImage(base64,mediaType){
+  const schema={type:'object',additionalProperties:false,required:['pairs'],properties:{
+    pairs:{type:'array',items:{type:'object',additionalProperties:false,required:['en','ja'],
+      properties:{en:{type:'string'},ja:{type:'string'}}}}}};
+  return callClaude({
+    system:[
+      'あなたは英語学習教材のOCR係です。画像から「英文」と対応する「日本語訳」のペアを正確に抽出します。',
+      '重要な規則:',
+      '1. 教材は番号付きのことが多い。英文と和訳が別の段（左右の見開きや上下）に分かれていても、同じ番号どうしを必ず対応させる。',
+      '2. ひとつの番号に複数の文がある場合は、その番号全体を1ペアにまとめる（en は英文をスペースで連結、ja は和訳を連結）。',
+      '3. 次のものは抽出しない: セクション見出し(例「(A) Patterns of English Sentences」)、文型ラベル(例「S + V + Noun」)、ページ番号、チェックボックスや□☆などの記号、ページ下部の comment / 注 / 解説の補足。',
+      '4. 英文は原文どおりに(誤字も直さない、太字や斜体の装飾記号は除く)。改行は空白に。',
+      '5. 番号順に並べる。対応する和訳が画像に無い番号は ja を空文字にする。',
+    ].join('\n'),
+    content:[
+      {type:'image',source:{type:'base64',media_type:mediaType,data:base64}},
+      {type:'text',text:'この画像から英文と日本語訳のペアを番号順にすべて抽出してください。'},
+    ],
+    schema,maxTokens:8000,
+  });
+}
+
+/* 解説生成: {grammar, vocab:[{term,meaning}]} */
+async function explainSentence(en,ja){
+  const schema={type:'object',additionalProperties:false,required:['grammar','vocab'],properties:{
+    grammar:{type:'string'},
+    vocab:{type:'array',items:{type:'object',additionalProperties:false,required:['term','meaning'],
+      properties:{term:{type:'string'},meaning:{type:'string'}}}}}};
+  return callClaude({
+    system:'あなたは丁寧な英語の先生です。日本人学習者向けに、文型・時制・構文などの文法ポイントを日本語で簡潔に解説し、重要な単語・熟語を抜き出して意味を添えます。専門用語は最小限に。',
+    content:[{type:'text',text:`英文: ${en}\n和訳: ${ja}\n\nこの英文の文法解説（grammar）と、覚えるべき単語・熟語のリスト（vocab）を作ってください。`}],
+    schema,maxTokens:3000,
+  });
+}
+
+/* 意味ベース採点: {score, correct, feedback} */
+async function gradeTranslation(target,ja,got){
+  const schema={type:'object',additionalProperties:false,required:['score','correct','feedback'],properties:{
+    score:{type:'integer'},correct:{type:'boolean'},feedback:{type:'string'}}};
+  return callClaude({
+    system:'あなたは英作文の採点者です。模範解答と語句が違っても、意味が同じで文法的に正しければ正解とみなします。score は0〜100、correct は概ね80点以上でtrue。feedback は日本語で1〜2文、良い点と直すべき点を簡潔に。',
+    content:[{type:'text',text:`和文: ${ja}\n模範解答: ${target}\n学習者の解答: ${got}\n\n採点してください。`}],
+    schema,maxTokens:1000,
+  });
+}
+
+/* ============================================================
+   画面ルーティング
+============================================================ */
+const app=document.getElementById('app');
+let tab='home';
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
+  tab=t.dataset.tab;
+  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x===t));
+  render();
+});
+function render(){
+  if(tab==='home')renderHome();
+  else if(tab==='add')renderAdd();
+  else renderList();
+}
+
+/* ---------- 今日（ホーム） ---------- */
+function renderHome(){
+  const now=Date.now();
+  const due=cards.filter(c=>c.learned&&c.due<=now);
+  const newCards=cards.filter(c=>!c.learned);
+  const learnedToday=cards.filter(c=>c.learned).length;
+  let h='';
+  h+=`<div class="card">
+     <div class="row" style="justify-content:space-between">
+       <div><b>今日のテスト</b> <span class="pill due">${due.length}</span></div>
+       <div><b>未学習</b> <span class="pill new">${newCards.length}</span></div>
+       <div class="muted">学習済 ${learnedToday} 文</div>
+     </div>
+     <div class="row" style="margin-top:12px">
+       <button class="primary" onclick="startQueue('review')" ${due.length?'':'disabled'}>テスト開始（${due.length}）</button>
+       <button class="primary" onclick="startQueue('learn')" ${newCards.length?'':'disabled'}>新規を学習（5文）</button>
+       <button class="ghost small" onclick="startQueue('practice')" title="期限を無視して全文を練習">練習モード（期限無視）</button>
+     </div>
+   </div>`;
+
+  if(due.length){
+    h+=`<h3 class="muted">期限が来た文</h3>`;
+    due.slice(0,8).forEach(c=>h+=miniCard(c));
+  }
+  if(!cards.length){
+    h+=`<div class="empty">まだ文がありません。<br>「文を追加」タブから英文と和訳を登録してください。</div>`;
+  }
+  app.innerHTML=h;
+}
+function miniCard(c){
+  const overdue=c.learned&&c.due<=Date.now();
+  return `<div class="card">
+    <div class="en">${esc(c.en)}</div>
+    <div class="ja">${esc(c.ja)}</div>
+    <div class="row" style="margin-top:8px">
+      ${c.learned?`<span class="pill ${overdue?'due':''}">${overdue?'要テスト':'次: '+fmtDue(c.due)}</span>`:`<span class="pill new">未学習</span>`}
+      <span class="muted">復習 ${c.reps||0}回 / つまずき ${c.lapses||0}</span>
+    </div>
+  </div>`;
+}
+
+/* ---------- 文を追加 ---------- */
+function renderAdd(){
+  app.innerHTML=`
+   <div class="card">
+     <div class="row" style="justify-content:space-between">
+       <b>Claude API キー</b>
+       <span class="pill ${hasKey()?'':'new'}">${hasKey()?'設定済み':'未設定'}</span>
+     </div>
+     <p class="muted">OCR・解説生成・AI採点に使います。この端末にのみ保存されます（試作版）。</p>
+     <div class="row">
+       <input id="apikey" type="password" placeholder="sk-ant-..." value="${esc(getKey())}" style="flex:1">
+       <button onclick="saveApiKey()">保存</button>
+     </div>
+     <span id="keymsg" class="muted"></span>
+   </div>
+
+   <div class="card">
+     <b>🔊 お手本の声</b>
+     <p class="muted">この端末の英語音声から選べます。Chromeなら「Google US English」が比較的自然です。</p>
+     <div class="row">
+       <select id="voicesel" style="flex:1">${voiceOptions()}</select>
+       <button onclick="testVoice()">試聴</button>
+       <button onclick="saveVoice()">保存</button>
+     </div>
+     <span id="voicemsg" class="muted"></span>
+     <p class="hint">声が機械的・種類が少ない場合: macOSの「システム設定 → アクセシビリティ → 読み上げコンテンツ → システムの声 → 英語(米国)」で Enhanced/Premium の声を追加すると、ここに出てきます（追加後はページ再読込）。</p>
+   </div>
+
+   <div class="card">
+     <b>📷 写真から読み取る（OCR）</b>
+     <p class="muted">英文と和訳が写った写真を選ぶと、Claudeがペアを抽出して下の欄に入れます。</p>
+     <div class="row">
+       <input id="photo" type="file" accept="image/*">
+       <button class="primary" onclick="runOCR()" ${hasKey()?'':'disabled'}>読み取る</button>
+     </div>
+     <span id="ocrmsg" class="muted"></span>
+   </div>
+
+   <div class="card">
+     <b>英文と和訳を追加</b>
+     <p class="muted">1文ごとに「英文」の次の行に「和訳」を書き、空行で区切ってください。OCR結果もここに入ります。編集してから追加できます。</p>
+     <textarea id="bulk" placeholder="He has lived in Tokyo for ten years.&#10;彼は10年間東京に住んでいる。&#10;&#10;I wish I could speak French.&#10;フランス語が話せたらいいのに。"></textarea>
+     <div class="row" style="margin-top:10px">
+       <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)">
+         <input type="checkbox" id="autonotes" ${hasKey()?'checked':''} style="width:auto"> 追加時にAIで解説を自動生成
+       </label>
+     </div>
+     <div class="row" style="margin-top:10px">
+       <button class="primary" onclick="addBulk()">追加する</button>
+       <span id="addmsg" class="muted"></span>
+     </div>
+   </div>
+
+   <div class="card">
+     <b>データの移行 / バックアップ</b>
+     <p class="muted">アドレスを変えるとき（file:// → localhost など）に使います。元のページで「エクスポート」→ こちらで「インポート」。</p>
+     <div class="row">
+       <button class="ghost small" onclick="exportData()">エクスポート</button>
+       <input type="file" id="importfile" accept="application/json" style="display:none" onchange="importData()">
+       <button class="ghost small" onclick="document.getElementById('importfile').click()">インポート</button>
+     </div>
+     <span id="iemsg" class="muted"></span>
+   </div>`;
+}
+function importData(){
+  const f=document.getElementById('importfile').files[0];
+  const msg=document.getElementById('iemsg');
+  if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{
+    try{
+      const arr=JSON.parse(r.result);
+      if(!Array.isArray(arr))throw new Error('形式が違います');
+      cards=arr;save(cards);
+      msg.textContent=`${arr.length} 文を読み込みました。`;
+    }catch(e){msg.textContent='⚠ 読み込み失敗: '+e.message;}
+  };
+  r.readAsText(f);
+}
+function saveApiKey(){
+  setKey(document.getElementById('apikey').value);
+  document.getElementById('keymsg').textContent=hasKey()?'保存しました。':'空です。';
+  renderAdd();
+}
+function voiceOptions(){
+  if(!_voices.length)loadVoices();
+  const cur=localStorage.getItem(KEY_VOICE)||bestVoiceName();
+  const list=enVoices();
+  if(!list.length)return '<option>(英語音声が見つかりません。ページを再読込してください)</option>';
+  return list.map(v=>`<option value="${esc(v.name)}" ${v.name===cur?'selected':''}>${esc(v.name)} — ${esc(v.lang)}</option>`).join('');
+}
+function saveVoice(){
+  const name=document.getElementById('voicesel').value;
+  localStorage.setItem(KEY_VOICE,name);
+  document.getElementById('voicemsg').textContent='この声を保存しました。';
+}
+function testVoice(){
+  const name=document.getElementById('voicesel').value;
+  const v=_voices.find(x=>x.name===name);
+  try{
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance('One night he came home very tired and sad.');
+    if(v){u.voice=v;u.lang=v.lang;}else{u.lang='en-US';}
+    u.rate=0.92;
+    speechSynthesis.speak(u);
+  }catch(e){}
+}
+function fileToBase64(file){
+  return new Promise((res,rej)=>{
+    const r=new FileReader();
+    r.onload=()=>res(r.result.split(',')[1]);
+    r.onerror=rej;r.readAsDataURL(file);
+  });
+}
+async function runOCR(){
+  const f=document.getElementById('photo').files[0];
+  const msg=document.getElementById('ocrmsg');
+  if(!f){msg.textContent='画像を選んでください。';return;}
+  msg.textContent='🔍 読み取り中…（数秒〜十数秒）';
+  try{
+    const b64=await fileToBase64(f);
+    const {pairs}=await ocrImage(b64,f.type||'image/jpeg');
+    const text=pairs.map(p=>`${p.en}\n${p.ja}`).join('\n\n');
+    const ta=document.getElementById('bulk');
+    ta.value=ta.value?ta.value+'\n\n'+text:text;
+    msg.textContent=`${pairs.length} 文を読み取りました。内容を確認して「追加する」を押してください。`;
+  }catch(e){msg.textContent='⚠ '+e.message;}
+}
+async function addBulk(){
+  const raw=document.getElementById('bulk').value.trim();
+  if(!raw)return;
+  const auto=document.getElementById('autonotes')?.checked && hasKey();
+  const blocks=raw.split(/\n\s*\n/);
+  const added=[];
+  blocks.forEach(b=>{
+    const lines=b.split('\n').map(s=>s.trim()).filter(Boolean);
+    if(lines.length<2)return;
+    const en=lines[0], ja=lines.slice(1).join(' ');
+    const card={id:uid(),en,ja,notes:'',learned:false,
+      reps:0,lapses:0,ease:2.5,intervalDays:0,msIndex:0,due:Date.now(),readCount:0};
+    cards.push(card);added.push(card);
+  });
+  save(cards);
+  const msg=document.getElementById('addmsg');
+  msg.textContent=`${added.length} 文を追加しました。`;
+  document.getElementById('bulk').value='';
+  if(auto&&added.length){
+    msg.textContent=`${added.length} 文を追加。AI解説を生成中… (0/${added.length})`;
+    let done=0;
+    for(const c of added){
+      try{
+        const {grammar,vocab}=await explainSentence(c.en,c.ja);
+        c.notes='【文法】\n'+grammar+'\n\n【単語・熟語】\n'+vocab.map(v=>`・${v.term}: ${v.meaning}`).join('\n');
+        save(cards);
+      }catch(e){c.notes='(解説生成に失敗: '+e.message+')';}
+      done++;msg.textContent=`${added.length} 文を追加。AI解説を生成中… (${done}/${added.length})`;
+    }
+    msg.textContent=`${added.length} 文を追加し、解説を生成しました。`;
+  }
+}
+
+/* ---------- 一覧 ---------- */
+function renderList(){
+  if(!cards.length){app.innerHTML=`<div class="empty">文がありません。</div>`;return;}
+  let h=`<div class="row" style="justify-content:flex-end;margin-bottom:8px">
+     <button class="ghost small" onclick="exportData()">エクスポート</button></div>`;
+  cards.forEach(c=>{
+    h+=`<div class="card">
+      <div class="en">${esc(c.en)}</div>
+      <div class="ja">${esc(c.ja)}</div>
+      ${c.notes?`<div class="notes">${esc(c.notes)}</div>`:''}
+      <div class="row" style="margin-top:8px">
+        ${c.learned?`<span class="pill">次: ${fmtDue(c.due)}</span>`:`<span class="pill new">未学習</span>`}
+        <button class="small" onclick="startOne('${c.id}')">学習/テスト</button>
+        <button class="small ghost" onclick="delCard('${c.id}')">削除</button>
+      </div></div>`;
+  });
+  app.innerHTML=h;
+}
+function delCard(id){cards=cards.filter(c=>c.id!==id);save(cards);render();}
+function exportData(){
+  const blob=new Blob([JSON.stringify(cards,null,2)],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='english-memorizer.json';a.click();
+}
+
+/* ============================================================
+   セッション（学習 / テスト）
+============================================================ */
+let queue=[],qMode='review';
+function startQueue(mode){
+  const now=Date.now();
+  qMode=mode;
+  if(mode==='learn')      queue=cards.filter(c=>!c.learned).slice(0,5);
+  else if(mode==='review')queue=cards.filter(c=>c.learned&&c.due<=now);
+  else                    queue=cards.slice(); // practice: 全部
+  if(!queue.length){render();return;}
+  nextInQueue();
+}
+function startOne(id){
+  const c=cards.find(x=>x.id===id);if(!c)return;
+  queue=[c];qMode=c.learned?'review':'learn';nextInQueue();
+}
+function nextInQueue(){
+  if(!queue.length){app.innerHTML=`<div class="empty">完了！お疲れさまでした 🎉<br><button class="primary" style="margin-top:14px" onclick="goHome()">ホームへ</button></div>`;return;}
+  const c=queue[0];
+  if(qMode==='practice') practiceFlow(c);
+  else if(qMode==='learn'||(!c.learned)) learnFlow(c);
+  else reviewFlow(c);
+}
+function finishCard(){queue.shift();save(cards);nextInQueue();}
+
+/* 練習モード（期限無視）: 必ず完全暗唱。SRSは変更しない（純粋な練習） */
+function practiceFlow(c){
+  stepFullRecall(c,()=>{ finishCard(); });
+}
+
+/* 「覚えてる」スキップ: この文を飛ばして次の文へ */
+function markKnownNext(){
+  const c=queue[0];
+  if(c && qMode!=='practice'){
+    if(!c.learned){c.learned=true;if(c.msIndex==null)c.msIndex=0;}
+    scheduleNext(c,true);  // 覚えている扱いで次回予定を先へ
+  }
+  finishCard();
+}
+function goHome(){tab='home';document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab==='home'));render();}
+
+/* 「次へ」コールバックをグローバル参照で保持（onclickから安全に呼ぶ） */
+function setNext(fn){ window.__next=fn||(()=>{}); }
+
+/* ---------- 学習フロー（新規）: 解説→音読×3→cloze→並べ替え→ディクテ→和訳→完全暗唱 ---------- */
+function learnFlow(c){
+  const steps=[
+    n=>stepStudy(c,n),
+    n=>stepRead(c,n),
+    n=>stepCloze(c,0.3,n),
+    n=>stepCloze(c,0.6,n),
+    n=>stepScramble(c,n),
+    n=>stepFullRecall(c,n),
+  ];
+  let i=0;
+  function run(){ if(i>=steps.length){c.learned=true;c.msIndex=0;scheduleNext(c,true);finishCard();return;} steps[i++](run); }
+  run();
+}
+
+/* ---------- テストフロー（復習）: 数種からランダム、合格でSRS更新 ---------- */
+function reviewFlow(c){
+  const tests=[stepTranslate,stepDictation,(cc,next)=>stepCloze(cc,0.7,next),stepFullRecall];
+  const t=tests[Math.floor(Math.random()*tests.length)];
+  t(c,(passed)=>{ scheduleNext(c,passed!==false); finishCard(); });
+}
+
+/* ====== 各ステップ ====== */
+function frame(c,inner){
+  return `<div class="card">
+    <div class="stepbadge">${esc(c.ja)}</div>
+    ${inner}
+  </div>`;
+}
+
+function stepStudy(c,next){
+  setNext(next);
+  paint();
+  function paint(){
+    app.innerHTML=frame(c,`
+      <div class="en">${esc(c.en)}</div>
+      <div class="ja">${esc(c.ja)}</div>
+      <div id="notesbox">${c.notes?`<div class="notes">${esc(c.notes)}</div>`:`<div class="hint">解説メモは未登録。${hasKey()?'':'（APIキーを設定すると生成できます）'}</div>`}</div>
+      <div class="row" style="margin-top:12px">
+        <button onclick="speak('${escJs(c.en)}')">🔊 お手本を聞く</button>
+        ${(!c.notes&&hasKey())?`<button onclick="genNotes()">🤖 AIで解説生成</button>`:''}
+        <button onclick="markKnownNext()">✓ もう覚えてる（次の文へ）</button>
+        <button class="primary" onclick="__next()">覚えた、次へ</button>
+      </div>`);
+  }
+  window.genNotes=async()=>{
+    document.getElementById('notesbox').innerHTML=`<div class="hint">🤖 生成中…</div>`;
+    try{
+      const {grammar,vocab}=await explainSentence(c.en,c.ja);
+      c.notes='【文法】\n'+grammar+'\n\n【単語・熟語】\n'+vocab.map(v=>`・${v.term}: ${v.meaning}`).join('\n');
+      save(cards);paint();
+    }catch(e){document.getElementById('notesbox').innerHTML=`<div class="hint ng">⚠ ${e.message}</div>`;}
+  };
+}
+
+function stepRead(c,next){
+  setNext(next);
+  c.readCount=0;
+  paintRead();
+  function paintRead(){
+    app.innerHTML=frame(c,`
+      <div class="stepbadge">① 音読（${READ_GOAL}回以上・自動採点）</div>
+      <div class="en">${esc(c.en)}</div>
+      <div class="row" style="margin-top:10px">
+        <button onclick="speak('${escJs(c.en)}')">🔊 お手本</button>
+        <button class="primary" id="recbtn" onclick="doRead()">🎤 音読する（${c.readCount}/${READ_GOAL}）</button>
+        <button class="ghost small" onclick="__next()">手動で次へ</button>
+      </div>
+      <div id="readres"></div>`);
+  }
+  function gradeRead(heard){
+    const res=document.getElementById('readres');if(!res)return;
+    const s=similarity(c.en,heard);const pct=Math.round(s*100);
+    const cls=s>=PASS?'ok':s>=0.6?'warn':'ng';
+    if(s>=PASS)c.readCount++;
+    res.innerHTML=`<div class="score ${cls}">${pct}%</div>
+      <div class="muted">聞き取り: ${esc(heard||'(なし)')}</div>
+      <div class="diff">${diffHTML(c.en,heard)}</div>
+      <div class="hint">${s>=PASS?'OK！':'もう一度はっきり読んでみましょう'}</div>`;
+    if(c.readCount>=READ_GOAL){
+      res.innerHTML+=`<div class="row" style="margin-top:10px"><button class="primary" onclick="__next()">${READ_GOAL}回達成！次へ</button></div>`;
+    }else{
+      const b=document.getElementById('recbtn');
+      if(b){b.textContent=`🎤 音読する（${c.readCount}/${READ_GOAL}）`;b.setAttribute('onclick','doRead()');}
+    }
+  }
+  window.doRead=()=>{
+    const res=document.getElementById('readres');
+    const btn=document.getElementById('recbtn');
+    res.innerHTML=`<p class="muted">🎙 録音中… 読み終わったら「停止して採点」を押してください（途中で間を置いてもOK）</p><div class="hint" id="livetext"></div>`;
+    if(btn){btn.textContent='⏹ 停止して採点';btn.setAttribute('onclick','window.__stopRec&&window.__stopRec()');}
+    listenManual(t=>{const lt=document.getElementById('livetext');if(lt)lt.textContent=t;})
+      .then(heard=>gradeRead(heard))
+      .catch(e=>{res.innerHTML=`<p class="ng">⚠ ${e}</p><div class="row"><button onclick="markReadManual()">マイク無しで1回分カウント</button></div>`;});
+  };
+  window.markReadManual=()=>{c.readCount++;if(c.readCount>=READ_GOAL)__next();else paintRead();};
+}
+
+function stepCloze(c,ratio,next){
+  setNext(next);
+  const toks=c.en.split(/(\s+)/); // 空白も保持
+  const wordIdx=toks.map((t,i)=>/\w/.test(t)?i:-1).filter(i=>i>=0);
+  const blanks=new Set();
+  // 一定割合をランダムに穴あけ
+  const n=Math.max(1,Math.round(wordIdx.length*ratio));
+  const shuffled=[...wordIdx].sort(()=>Math.random()-0.5).slice(0,n);
+  shuffled.forEach(i=>blanks.add(i));
+  let inputsHTML=toks.map((t,i)=>{
+    if(blanks.has(i)){
+      const hint=t[0];
+      return `<input data-i="${i}" style="width:${Math.max(60,t.length*14)}px;display:inline-block" placeholder="${hint}…">`;
+    }
+    return /\S/.test(t)?`<span>${esc(t)}</span>`:t;
+  }).join('');
+  app.innerHTML=frame(c,`
+    <div class="stepbadge">② 穴埋め（${Math.round(ratio*100)}% を隠す）</div>
+    <div style="font-size:18px;line-height:2.2">${inputsHTML}</div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="speak('${escJs(c.en)}')">🔊 ヒント音声</button>
+      <button class="primary" onclick="checkCloze()">答え合わせ</button>
+    </div>
+    <div id="clozeres"></div>`);
+  window.checkCloze=()=>{
+    let ok=true;
+    document.querySelectorAll('#app input[data-i]').forEach(inp=>{
+      const i=+inp.dataset.i;const ans=toks[i];
+      const good=norm(inp.value)===norm(ans);
+      inp.style.borderColor=good?'var(--ok)':'var(--ng)';
+      if(!good){ok=false;inp.value=ans;}
+    });
+    document.getElementById('clozeres').innerHTML=
+      `<div class="hint">${ok?'全問正解！':'赤い箇所は正答に直しました。'}</div>
+       <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${ok})">次へ</button></div>`;
+  };
+}
+
+function stepScramble(c,next){
+  setNext(next);
+  const ws=c.en.replace(/\s+/g,' ').trim().split(' ');
+  const order=ws.map((w,i)=>i).sort(()=>Math.random()-0.5);
+  let picked=[];
+  paint();
+  function paint(){
+    app.innerHTML=frame(c,`
+      <div class="stepbadge">③ 並べ替え</div>
+      <div class="card" style="min-height:48px;background:var(--panel2)"><b>${picked.map(i=>esc(ws[i])).join(' ')||'<span class=muted>ここに組み立て</span>'}</b></div>
+      <div class="chips" id="chips">
+        ${order.map(i=>`<span class="chip ${picked.includes(i)?'used':''}" onclick="pick(${i})">${esc(ws[i])}</span>`).join('')}
+      </div>
+      <div class="row">
+        <button class="ghost" onclick="undoPick()">← 戻す</button>
+        <button class="primary" onclick="checkScramble()">確定</button>
+      </div>
+      <div id="scrres"></div>`);
+  }
+  window.pick=i=>{if(!picked.includes(i)){picked.push(i);paint();}};
+  window.undoPick=()=>{picked.pop();paint();};
+  window.checkScramble=()=>{
+    const got=picked.map(i=>ws[i]).join(' ');
+    const ok=norm(got)===norm(c.en);
+    document.getElementById('scrres').innerHTML=
+      `<div class="score ${ok?'ok':'ng'}">${ok?'正解！':'不正解'}</div>
+       ${ok?'':`<div class="muted">正答: ${esc(c.en)}</div>`}
+       <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${ok})">次へ</button></div>`;
+  };
+}
+
+function stepDictation(c,next){
+  setNext(next);
+  app.innerHTML=frame(c,`
+    <div class="stepbadge">④ ディクテーション（音声を聞いて書く）</div>
+    <div class="row"><button class="primary" onclick="speak('${escJs(c.en)}')">🔊 もう一度聞く</button></div>
+    <label class="field">聞こえた英文を入力</label>
+    <textarea id="dicin" style="min-height:70px"></textarea>
+    <div class="row" style="margin-top:8px"><button class="primary" onclick="checkDic()">答え合わせ</button></div>
+    <div id="dicres"></div>`);
+  speak(c.en);
+  window.checkDic=()=>{
+    const got=document.getElementById('dicin').value;
+    const s=similarity(c.en,got),pct=Math.round(s*100),ok=s>=PASS;
+    document.getElementById('dicres').innerHTML=
+      `<div class="score ${ok?'ok':'ng'}">${pct}%</div>
+       <div class="muted">正答: ${esc(c.en)}</div>
+       <div class="diff">${diffHTML(c.en,got)}</div>
+       <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${ok})">次へ</button></div>`;
+  };
+}
+
+function stepTranslate(c,next){
+  setNext(next);
+  app.innerHTML=frame(c,`
+    <div class="stepbadge">⑤ 和文英訳（日本語→英語）</div>
+    <div class="en" style="font-weight:600">${esc(c.ja)}</div>
+    <label class="field">英語で書く（言ってから書くと効果的）</label>
+    <textarea id="trin" style="min-height:70px"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" onclick="checkTr()">答え合わせ</button>
+      ${hasKey()?`<button onclick="aiGrade()">🤖 AIで採点（意味重視）</button>`:''}
+      <button class="ghost small" onclick="speak('${escJs(c.en)}')">🔊 正答を聞く</button>
+    </div>
+    <div id="trres"></div>`);
+  window.checkTr=()=>{
+    const got=document.getElementById('trin').value;
+    const s=similarity(c.en,got),pct=Math.round(s*100),ok=s>=PASS;
+    document.getElementById('trres').innerHTML=
+      `<div class="score ${ok?'ok':s>=0.6?'warn':'ng'}">${pct}%</div>
+       <div class="muted">模範: ${esc(c.en)}</div>
+       <div class="diff">${diffHTML(c.en,got)}</div>
+       <div class="hint">${ok?'合格！':'表現が違っても意味が合えばOKな場合あり → AI採点を試してみてください'}</div>
+       <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${ok})">次へ</button></div>`;
+  };
+  window.aiGrade=async()=>{
+    const got=document.getElementById('trin').value;
+    const box=document.getElementById('trres');
+    box.innerHTML=`<div class="hint">🤖 採点中…</div>`;
+    try{
+      const {score,correct,feedback}=await gradeTranslation(c.en,c.ja,got);
+      box.innerHTML=`<div class="score ${correct?'ok':score>=60?'warn':'ng'}">${score}点</div>
+        <div class="muted">模範: ${esc(c.en)}</div>
+        <div class="hint">${esc(feedback)}</div>
+        <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${correct})">次へ</button></div>`;
+    }catch(e){box.innerHTML=`<div class="hint ng">⚠ ${e.message}</div>`;}
+  };
+}
+
+function stepFullRecall(c,next){
+  setNext(next);
+  app.innerHTML=frame(c,`
+    <div class="stepbadge">⑥ 完全暗唱（何も見ずに）→ 音読 & 筆記</div>
+    <div class="en" style="font-weight:600">${esc(c.ja)}</div>
+    <div class="row" style="margin-top:10px">
+      <button class="primary" id="recallbtn" onclick="recallSpeak()">🎤 暗唱する（音読採点）</button>
+      <button onclick="markKnownNext()">✓ 覚えてる（次の文へ）</button>
+    </div>
+    <div id="rsres"></div>
+    <label class="field">続けて、何も見ずに書く</label>
+    <textarea id="rsin" style="min-height:70px"></textarea>
+    <div class="row" style="margin-top:8px"><button class="primary" onclick="checkRecall()">答え合わせ</button></div>
+    <div id="rwres"></div>`);
+  let spoke=0;
+  window.recallSpeak=()=>{
+    const res=document.getElementById('rsres');
+    const btn=document.getElementById('recallbtn');
+    res.innerHTML=`<p class="muted">🎙 録音中… 終わったら「停止して採点」（途中で間を置いてもOK）</p><div class="hint" id="recalllive"></div>`;
+    if(btn){btn.textContent='⏹ 停止して採点';btn.setAttribute('onclick','window.__stopRec&&window.__stopRec()');}
+    listenManual(t=>{const l=document.getElementById('recalllive');if(l)l.textContent=t;})
+      .then(heard=>{const s=similarity(c.en,heard);spoke=s;
+        res.innerHTML=`<div class="score ${s>=PASS?'ok':'ng'}">${Math.round(s*100)}%</div><div class="muted">${esc(heard||'(なし)')}</div>`;
+        if(btn){btn.textContent='🎤 もう一度暗唱';btn.setAttribute('onclick','recallSpeak()');}
+      })
+      .catch(e=>{res.innerHTML=`<p class="ng">⚠ ${e}</p>`;if(btn){btn.textContent='🎤 暗唱する（音読採点）';btn.setAttribute('onclick','recallSpeak()');}});
+  };
+  window.checkRecall=()=>{
+    const got=document.getElementById('rsin').value;
+    const s=similarity(c.en,got),pct=Math.round(s*100);
+    const pass=(s>=PASS)||(spoke>=PASS);
+    document.getElementById('rwres').innerHTML=
+      `<div class="score ${s>=PASS?'ok':'ng'}">${pct}%</div>
+       <div class="muted">正答: ${esc(c.en)}</div>
+       <div class="diff">${diffHTML(c.en,got)}</div>
+       <div class="row" style="margin-top:8px"><button class="primary" onclick="__next(${pass})">完了</button></div>`;
+  };
+}
+
+/* ---------- 小物 ---------- */
+function esc(s){return (s||'').replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));}
+function escJs(s){return (s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/\n/g,' ');}
+function fmtDue(ts){
+  const d=ts-Date.now();
+  if(d<=0)return '今すぐ';
+  if(d<DAY)return Math.round(d/3600000)+'時間後';
+  return Math.round(d/DAY)+'日後';
+}
+
+// 音声リスト初期化（Chromeは非同期で読み込まれる）
+if(window.speechSynthesis){ loadVoices(); speechSynthesis.onvoiceschanged=()=>{ loadVoices(); if(tab==='add')render(); }; }
+render();
+</script>
+</body>
+</html>
