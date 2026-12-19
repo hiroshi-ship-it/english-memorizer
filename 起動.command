@@ -2,7 +2,7 @@
 # 英文暗記アプリ ランチャー（ダブルクリックで起動）
 cd "$(dirname "$0")"
 # すでに起動していなければサーバーを立てる
-python3 -m http.server 8000 >/dev/null 2>&1 &
+python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
 SERVER_PID=$!
 sleep 1
 open "http://localhost:8000/index.html"
